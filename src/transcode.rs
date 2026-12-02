@@ -211,9 +211,10 @@ async fn encoder() -> Result<&'static Pick, String> {
 }
 
 /// Starts the re-encoding stage in front of `up`; returns where the engine sends to.
-pub fn spawn(shared: Arc<Shared>, id: u64, name: String, kbps: u32, up: UnboundedSender<UpMsg>) -> UnboundedSender<UpMsg> {
+/// With `only_above`, the video goes on as OBS sends it unless OBS announces more than `kbps`.
+pub fn spawn(shared: Arc<Shared>, id: u64, name: String, kbps: u32, only_above: bool, up: UnboundedSender<UpMsg>) -> UnboundedSender<UpMsg> {
     let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(run(shared, id, name, kbps, rx, up));
+    tokio::spawn(run(shared, id, name, kbps, only_above, rx, up));
     tx
 }
 
@@ -298,6 +299,9 @@ struct Stage {
     failures: u32,
     /// Gave up on ffmpeg: the stream goes on as OBS sends it.
     passthrough: bool,
+    /// Re-encodes only once OBS announces more than `kbps` (a platform's limit); until then
+    /// the stream goes on as OBS sends it.
+    below_limit: bool,
     /// Latest decoder config from OBS, fed to every new ffmpeg run.
     video_header: Option<OutPacket>,
     /// Frame rate and size OBS announced.
@@ -340,6 +344,9 @@ impl Stage {
         if let Some(o) = st.outputs.iter_mut().find(|o| o.id == self.id) {
             o.encoder = encoder.to_string();
             o.transcode_error = error;
+            if !encoder.is_empty() {
+                o.video_kbps = self.kbps;
+            }
         }
     }
 
@@ -599,7 +606,7 @@ impl Stage {
     }
 }
 
-async fn run(shared: Arc<Shared>, id: u64, name: String, kbps: u32, mut rx: UnboundedReceiver<UpMsg>, up: UnboundedSender<UpMsg>) {
+async fn run(shared: Arc<Shared>, id: u64, name: String, kbps: u32, only_above: bool, mut rx: UnboundedReceiver<UpMsg>, up: UnboundedSender<UpMsg>) {
     let (ff_tx, mut ff_rx) = mpsc::unbounded_channel();
     let mut s = Stage {
         shared,
@@ -611,7 +618,8 @@ async fn run(shared: Arc<Shared>, id: u64, name: String, kbps: u32, mut rx: Unbo
         ff: None,
         runs: 0,
         failures: 0,
-        passthrough: false,
+        passthrough: only_above,
+        below_limit: only_above,
         video_header: None,
         video_info: None,
         audio: VecDeque::new(),
@@ -623,7 +631,7 @@ async fn run(shared: Arc<Shared>, id: u64, name: String, kbps: u32, mut rx: Unbo
         overloaded_at: None,
         started_at: Instant::now(),
         // the first run starts at the first keyframe
-        retry_at: Some(Instant::now()),
+        retry_at: (!only_above).then(Instant::now),
         pass_wait_key: false,
         hw_decode: true,
         run_hw: false,
@@ -639,6 +647,12 @@ async fn run(shared: Arc<Shared>, id: u64, name: String, kbps: u32, mut rx: Unbo
                 Some(UpMsg::Metadata(mut m)) => {
                     if let Some(fps) = m.video_frame_rate.filter(|f| *f > 0.0) {
                         s.video_info = Some((fps as f64, m.video_width.unwrap_or(0), m.video_height.unwrap_or(0)));
+                    }
+                    if let Some(obs) = m.video_bitrate_kbps.filter(|b| s.below_limit && *b > s.kbps) {
+                        log::info!("[{}] OBS sends {obs} kbps, above this platform's limit: re-encoding it at {} kbps", s.name, s.kbps);
+                        s.below_limit = false;
+                        s.passthrough = false;
+                        s.retry_at = Some(Instant::now());
                     }
                     if !s.passthrough {
                         m.video_bitrate_kbps = Some(s.kbps);

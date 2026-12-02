@@ -211,12 +211,13 @@ local function read_ports()
   ports.udp = port("udp_listen") or ports.udp
   lang = text:match("\n%s*language%s*=%s*\"(%a+)\"") or lang
   api_token = text:match("\n%s*api_token%s*=%s*\"(%w+)\"") or api_token
-  -- main destination plus every multistream destination, except those with a bitrate
-  -- of their own: the relay re-encodes their video, so OBS may send more than they take
+  -- main destination plus every enabled multistream destination, except those with a
+  -- bitrate of their own: the relay re-encodes their video, so OBS may send more than they take
   dest_urls = {}
-  local section, cur, main_url, main_kbps = "", nil, nil, 0
+  local section, cur, main_url, main_kbps, multistream = "", nil, nil, 0, true
+  local extras = {}
   local function close()
-    if cur and cur.url and (cur.kbps or 0) == 0 then table.insert(dest_urls, cur.url) end
+    if cur and cur.url and (cur.kbps or 0) == 0 and cur.enabled ~= false then table.insert(extras, cur.url) end
     cur = nil
   end
   for line in text:gmatch("[^\n]+") do
@@ -228,14 +229,22 @@ local function read_ports()
     elseif section == "" then
       main_url = line:match("^%s*upstream_url%s*=%s*\"([^\"]*)\"") or main_url
       main_kbps = tonumber(line:match("^%s*main_video_kbps%s*=%s*(%d+)")) or main_kbps
+    elseif section == "features" then
+      local on = line:match("^%s*multistream%s*=%s*(%a+)")
+      if on then multistream = on ~= "false" end
     elseif cur then
       cur.url = line:match("^%s*url%s*=%s*\"([^\"]*)\"") or cur.url
       cur.kbps = tonumber(line:match("^%s*video_kbps%s*=%s*(%d+)")) or cur.kbps
+      local on = line:match("^%s*enabled%s*=%s*(%a+)")
+      if on then cur.enabled = on ~= "false" end
     end
   end
   close()
   main_own_bitrate = main_kbps > 0
-  if main_url and not main_own_bitrate then table.insert(dest_urls, 1, main_url) end
+  if main_url and not main_own_bitrate then table.insert(dest_urls, main_url) end
+  if multistream then
+    for _, u in ipairs(extras) do table.insert(dest_urls, u) end
+  end
 end
 
 local function relay_server()
@@ -460,10 +469,14 @@ local PLATFORMS = {
   { name = "YouTube", max = nil, match = function(h) return h:find("youtube%.com$") end },
 }
 
+-- When a platform without a limit (YouTube, or any other) takes OBS' stream as is, OBS keeps
+-- its bitrate: the relay re-encodes Twitch and Kick down to their limit (only the keyframe
+-- rule applies here). Otherwise OBS is held to the lowest limit.
 local function platform_limits(service_name)
-  local names, max = {}, nil
+  local names, max, unlimited = {}, nil, false
   local function add(p)
     if not names[p.name] then names[p.name] = true; table.insert(names, p.name) end
+    if p.max == nil then unlimited = true end
     if p.max and (max == nil or p.max < max) then max = p.max end
   end
   for _, p in ipairs(PLATFORMS) do
@@ -471,14 +484,18 @@ local function platform_limits(service_name)
   end
   for _, u in ipairs(dest_urls) do
     local host = (u:match("^%a+://([^/:]+)") or ""):lower()
+    local known = false
     for _, p in ipairs(PLATFORMS) do
       if p.match(host) then
         add(p)
+        known = true
         break
       end
     end
+    if not known then unlimited = true end
   end
   if #names == 0 then return nil end
+  if unlimited then max = nil end
   return { names = table.concat(names, " + "), max = max }
 end
 

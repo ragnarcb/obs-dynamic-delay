@@ -1407,14 +1407,19 @@ let bannersKey = null;
 let overSince = 0;
 // Strictest bitrate cap among the destinations (same rules as the OBS script). A destination
 // with a bitrate of its own gets the video re-encoded, so OBS can send more than its cap.
+// The limit OBS is held to: the lowest one of the platforms that take OBS' stream as is, or
+// none when one of those has no limit (YouTube): the relay then re-encodes Twitch and Kick
+// down to theirs (as the OBS script and the relay do).
 function platformLimit() {
   const caps = { Twitch: 6000, Kick: 8000 };
   let best = null;
-  const own = (cfg.destinations || []).filter((d) => d.enabled && !d.video_kbps).map((d) => d.url);
+  const extras = cfg.features.multistream ? cfg.destinations || [] : [];
+  const own = extras.filter((d) => d.enabled && !d.video_kbps).map((d) => d.url);
   for (const u of [...(cfg.main_video_kbps ? [] : [cfg.upstream_url]), ...own]) {
     const host = hostOf(u);
     const name = isKickHost(host) ? "Kick" : isTwitchHost(host) ? "Twitch" : null;
-    if (name && (!best || caps[name] < best.max)) best = { name, max: caps[name] };
+    if (!name) return null;
+    if (!best || caps[name] < best.max) best = { name, max: caps[name] };
   }
   return best;
 }

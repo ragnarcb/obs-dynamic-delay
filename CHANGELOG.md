@@ -2,6 +2,12 @@
 
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [0.14.8] - 2026-12-02
+
+### Changed
+
+- **Multistream with YouTube no longer holds OBS to Twitch's 6000 kbps.** With Twitch (or Kick) taking OBS' stream as is, the OBS script set OBS' bitrate to the platform's limit at every stream start, so YouTube got 6000 too, and a streamer who set OBS to 15000 saw it go back to 6000 by itself. Now, when a platform without a limit (YouTube, or any other) also takes OBS' stream, OBS keeps its bitrate and the relay re-encodes Twitch (6000) and Kick (8000) down to their limit, only while OBS announces more than that; no **Bitrate of its own** to set. With only Twitch and Kick, OBS is still held to the lowest limit (no re-encoding needed), and the keyframe every 2 s is still applied. The script also skips switched-off destinations, and all of them with multistream off, as the relay does. The panel's over-the-limit warning follows the same rule. `scripts/e2e-platform-limit.sh` checks both cases.
+
 ## [0.14.7] - 2026-10-29
 
 ### Fixed

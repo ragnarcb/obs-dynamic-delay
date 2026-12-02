@@ -41,6 +41,10 @@ pub struct Dest {
     pub key: String,
     /// Video bitrate of its own, re-encoded by [`crate::transcode`] (0 = what OBS sends).
     pub video_kbps: u32,
+    /// Without a bitrate of its own: the platform's limit, re-encoded down to only while
+    /// OBS sends more (0 = none). Set when another platform takes OBS' stream as is with no
+    /// limit, so OBS keeps its bitrate for that one (see `main::destinations`).
+    pub cap_kbps: u32,
 }
 
 /// Starts publishing to `dest`; the session ends on [`UpMsg::Stop`]. `id` is the
@@ -269,19 +273,47 @@ async fn session(shared: Arc<Shared>, id: u64, dest: Dest, mut rx: UnboundedRece
     log::info!("[{}] stream finished", dest.name);
 }
 
-/// The Twitch VOD track (Enhanced RTMP multitrack audio) only goes to Twitch ingests. Kick
-/// also runs on `*.contribute.live-video.net` (IVS), under a 12 hex digit host, and rejects it.
-/// `DD_VOD_TRACK_ANY_HOST` sends it everywhere (end-to-end tests with a local receiver).
-fn takes_vod_track(url: &str) -> bool {
-    if std::env::var_os("DD_VOD_TRACK_ANY_HOST").is_some() {
-        return true;
+/// A platform with a video bitrate limit, told by its ingest host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Twitch,
+    Kick,
+}
+
+impl Platform {
+    /// Highest video bitrate it takes; the OBS script and the panel use the same numbers.
+    pub fn max_kbps(self) -> u32 {
+        match self {
+            Platform::Twitch => 6000,
+            Platform::Kick => 8000,
+        }
     }
-    let Some(host) = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) else { return false };
+}
+
+/// Kick also runs on `*.contribute.live-video.net` (IVS), as Twitch, under a 12 hex digit host.
+/// `DD_TWITCH_URL` makes URLs that start with it count as Twitch (end-to-end tests).
+pub fn platform(url: &str) -> Option<Platform> {
+    if std::env::var("DD_TWITCH_URL").is_ok_and(|t| !t.is_empty() && url.starts_with(&t)) {
+        return Some(Platform::Twitch);
+    }
+    let host = Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase))?;
     let first = host.split('.').next().unwrap_or("");
     let kick = (host.ends_with(".global-contribute.live-video.net") && first.len() == 12 && first.bytes().all(|b| b.is_ascii_hexdigit()))
         || host == "kick.com"
         || host.ends_with(".kick.com");
-    !kick && (host == "twitch.tv" || host.ends_with(".twitch.tv") || host.ends_with("contribute.live-video.net"))
+    if kick {
+        Some(Platform::Kick)
+    } else if host == "twitch.tv" || host.ends_with(".twitch.tv") || host.ends_with("contribute.live-video.net") {
+        Some(Platform::Twitch)
+    } else {
+        None
+    }
+}
+
+/// The Twitch VOD track (Enhanced RTMP multitrack audio) only goes to Twitch ingests: Kick
+/// rejects it. `DD_VOD_TRACK_ANY_HOST` sends it everywhere (end-to-end tests with a local receiver).
+fn takes_vod_track(url: &str) -> bool {
+    std::env::var_os("DD_VOD_TRACK_ANY_HOST").is_some() || platform(url) == Some(Platform::Twitch)
 }
 
 /// A write that makes no progress for this long means the connection is dead even
@@ -606,6 +638,9 @@ mod tests {
         ] {
             assert!(!takes_vod_track(u), "{u}");
         }
+        assert_eq!(platform("rtmps://fa723fc1b171.global-contribute.live-video.net:443/app"), Some(Platform::Kick));
+        assert_eq!(platform("rtmp://live.twitch.tv/app"), Some(Platform::Twitch));
+        assert_eq!(platform("rtmp://a.rtmp.youtube.com/live2"), None);
         // Kick never sees a multitrack packet, not even its header
         let mut o = Output::new(Duration::from_secs(10));
         o.vod_track = false;

@@ -207,9 +207,9 @@ class BridgeTest(unittest.TestCase):
         self.bridge.limits("Twitch")
         self.assertEqual(self.read_json(encoder), {"bitrate": 10000, "keyint_sec": 4})
 
-    def multistream(self, twitch_kbps):
+    def multistream(self, twitch_kbps, main="rtmp://a.rtmp.youtube.com/live2", extra="rtmp://live.twitch.tv/app", enabled="true"):
         # what the relay writes: YouTube as the main destination, Twitch as an extra one
-        (self.app / "config.toml").write_text(f"""upstream_url = "rtmp://a.rtmp.youtube.com/live2"
+        (self.app / "config.toml").write_text(f"""upstream_url = "{main}"
 main_video_kbps = 0
 
 [features]
@@ -218,9 +218,9 @@ multistream = true
 [[destinations]]
 id = 1
 name = "Twitch"
-url = "rtmp://live.twitch.tv/app"
+url = "{extra}"
 key = "k"
-enabled = true
+enabled = {enabled}
 auto_start = true
 video_kbps = {twitch_kbps}
 
@@ -236,7 +236,21 @@ position = "top-left"
         self.multistream(6000)  # Twitch re-encoded by the relay: YouTube keeps 15000
         self.bridge.limits()
         self.assertEqual(self.read_json(encoder)["bitrate"], 15000)
-        self.multistream(0)  # Twitch gets what OBS sends: capped
+        self.multistream(0)  # Twitch gets what OBS sends, but so does YouTube: the relay limits Twitch
+        self.bridge.limits()
+        self.assertEqual(self.read_json(encoder)["bitrate"], 15000)
+
+    def test_only_limited_platforms_cap_obs(self):
+        self.select("Advanced", advanced=True)
+        encoder = self.path / "streamEncoder.json"
+        self.save_json({"bitrate": 15000, "keyint_sec": 2}, encoder)
+        # YouTube switched off: Twitch alone takes what OBS sends
+        self.multistream(0, main="rtmp://live.twitch.tv/app", extra="rtmp://a.rtmp.youtube.com/live2", enabled="false")
+        self.bridge.limits()
+        self.assertEqual(self.read_json(encoder)["bitrate"], 6000)
+        # Kick and Twitch: the lowest limit
+        self.save_json({"bitrate": 15000, "keyint_sec": 2}, encoder)
+        self.multistream(0, main="rtmps://fa723fc1b171.global-contribute.live-video.net/app")
         self.bridge.limits()
         self.assertEqual(self.read_json(encoder)["bitrate"], 6000)
 
